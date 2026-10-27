@@ -103,6 +103,16 @@ func BuildSaveChanges(userID string) []byte {
 	return []byte(fmt.Sprintf(saveChangesMessageTemplate, userID, short))
 }
 
+// BuildCursorMessage wraps a base64 cursor payload in the server's current
+// "messages" batch format. The old single "cursor" field is accepted for
+// receiving (CursorPayloads' regex matches both) but the server no longer
+// relays single-field writes — they must be wrapped in "messages".
+func BuildCursorMessage(payload string, userID string) []byte {
+	return []byte(fmt.Sprintf(
+		`42["message",{"type":"cursor","messages":[{"cursor":"18;%s","time":%d,"user":"%s","useridoriginal":"%s"}]}]`,
+		payload, time.Now().UnixMilli(), userID, userID))
+}
+
 // buildSaveChanges собирает saveChanges-сообщение под конкретную сессию:
 // UserId — настоящий id участника (info.EditorUserID, при отсутствии —
 // сгенерированный session.UserID), UserShortId — производная от UserId
@@ -651,7 +661,14 @@ func (t *MailruDocsTransport) writerLoop() {
 		}
 
 		payload := base64.StdEncoding.EncodeToString(pending)
-		msg := fmt.Sprintf(`42["message",{"type":"cursor","cursor":"18;%s"}]`, payload)
+		sessionUserID := ""
+		t.Mu.RLock()
+		s := t.session
+		t.Mu.RUnlock()
+		if s != nil {
+			sessionUserID = s.UserID
+		}
+		msg := string(BuildCursorMessage(payload, sessionUserID))
 		// Measured 2026-10-23 on the public DiplomA.docx share: the docs edge
 		// (OnlyOffice DS, license type 3) answers the SECOND cursor write of any
 		// registered session — KA or real data — with disconnectReason 4004
@@ -659,10 +676,9 @@ func (t *MailruDocsTransport) writerLoop() {
 		// kicked the session at ~+18.4s; cursor data writes fare no better
 		// (probe12: a single 256KB data cursor -> 4004). With
 		// OF_MAILRU_KEEPALIVE=off the session stays on the engine.io server
-		// pings and survives 8m+, but tunnel data still has no write path: the
-		// saveChanges channel is accepted (no 4004) however it is processed
-		// only as a document write and is not peer-relayed, so it cannot carry
-		// tunnel bytes either. See HANDOVER.md.
+		// pings and survives 8m+, but the old single-field cursor format is
+		// no longer relayed by the server. The "messages" batch format is now
+		// used so the server actually forwards cursor entries to peers.
 		if err := session.safeWrite(websocket.TextMessage, []byte(msg)); err != nil {
 			utils.Debugf("[M-DOCS] Write error: %v", err)
 			if isFatalWriteError(err) {
@@ -740,7 +756,15 @@ func (t *MailruDocsTransport) keepAliveLoop() {
 	// Done(), and this one was the odd one out, so after Stop() the goroutine
 	// lingered for a full KeepAliveInterval. Harmless at the 10s default, but a
 	// long interval parks it for that long.
-	keepAliveMsg := `42["message",{"type":"cursor","cursor":"18;---KA---"}]`
+	keepAliveMsg := func() string {
+		var uid string
+		t.Mu.RLock()
+		if t.session != nil {
+			uid = t.session.UserID
+		}
+		t.Mu.RUnlock()
+		return string(BuildCursorMessage("---KA---", uid))
+	}
 
 	for t.tick(t.GetConfig().KeepAliveInterval) {
 		if os.Getenv("OF_MAILRU_KEEPALIVE") == "off" {
@@ -751,7 +775,7 @@ func (t *MailruDocsTransport) keepAliveLoop() {
 		t.Mu.Unlock()
 
 		if session != nil && session.Conn != nil {
-			if err := session.safeWrite(websocket.TextMessage, []byte(keepAliveMsg)); err != nil {
+			if err := session.safeWrite(websocket.TextMessage, []byte(keepAliveMsg())); err != nil {
 				// closeSession re-checks identity. A plain SetConnected(false)
 				// here would blank the flag of a FRESH session if the
 				// reconnect installed one while this write was in flight:
