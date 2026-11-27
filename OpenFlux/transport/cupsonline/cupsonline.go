@@ -13,6 +13,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -890,20 +891,20 @@ func (w *cupsWS) sendChunk(chunk []byte) error {
 // inside that and is byte-aligned.
 const bytesPerNumber = 6
 
-// cursorsFromBytes packs a blob into {row, column} integer pairs. The data
-// rides in the numbers because cups.online rejects a non-numeric column but
-// relays a cursor array of integers verbatim and in order. Trailing padding is
-// zero, which the length-prefixed framing on the far side reads as "no more
-// packets" and stops.
+// cursorsFromBytes packs a blob into cursors: one 48-bit word per cursor, the
+// word in "column" and the cursor's index in "row". The data rides in the
+// numbers because cups.online relays a cursor array of integers verbatim - but
+// only while the row sequence is non-decreasing: an out-of-order array is
+// rewritten into document offsets, which is what silently corrupted the
+// stream before (measured 2026-11-27: rows 900000,7,312 came back as
+// 900000,7835,8379 with a negative column). Counting rows are order-preserving
+// by construction. Trailing padding is zero, which the length-prefixed framing
+// on the far side reads as "no more packets" and stops.
 func cursorsFromBytes(blob []byte) []map[string]interface{} {
 	nums := packNumbers(blob)
-	cursors := make([]map[string]interface{}, 0, (len(nums)+1)/2)
-	for i := 0; i < len(nums); i += 2 {
-		c := map[string]interface{}{"row": nums[i], "column": uint64(0)}
-		if i+1 < len(nums) {
-			c["column"] = nums[i+1]
-		}
-		cursors = append(cursors, c)
+	cursors := make([]map[string]interface{}, 0, len(nums))
+	for i, v := range nums {
+		cursors = append(cursors, map[string]interface{}{"row": i, "column": v})
 	}
 	return cursors
 }
@@ -943,11 +944,24 @@ func bytesFromNumbers(nums []uint64) []byte {
 // asCursorInt reads a JSON number back as an integer. Values stay under 2^48,
 // which float64 (how encoding/json hands back a number) holds exactly.
 func asCursorInt(v interface{}) (uint64, bool) {
-	f, ok := v.(float64)
-	if !ok || f < 0 {
-		return 0, false
+	switch n := v.(type) {
+	case float64:
+		// JSON numbers arrive as float64; anything past 2^53 has already lost
+		// low bits, and a negative column is the server having rewritten the
+		// array, so both mean "this frame is not ours".
+		if n < 0 || n > 1<<53 {
+			return 0, false
+		}
+		return uint64(n), true
+	case uint64:
+		return n, true
+	case int:
+		if n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
 	}
-	return uint64(f), true
+	return 0, false
 }
 
 func (w *cupsWS) handleMessage(raw []byte) {
@@ -990,9 +1004,14 @@ func (w *cupsWS) handleReply(raw []byte) {
 	if len(cursors) == 0 {
 		return
 	}
-	// Rebuild the blob from the cursor integers, two per cursor in order, the
-	// reverse of cursorsFromBytes.
-	nums := make([]uint64, 0, len(cursors)*2)
+	// Rebuild the blob from the cursors: the reverse of cursorsFromBytes is the
+	// column of every cursor, in row order. Sorting by row costs nothing here
+	// and keeps the stream intact if the server ever returns them out of order.
+	type cell struct {
+		row uint64
+		col uint64
+	}
+	cells := make([]cell, 0, len(cursors))
 	for _, c := range cursors {
 		m, _ := c.(map[string]interface{})
 		if m == nil {
@@ -1003,7 +1022,12 @@ func (w *cupsWS) handleReply(raw []byte) {
 			return
 		}
 		col, _ := asCursorInt(m["column"])
-		nums = append(nums, row, col)
+		cells = append(cells, cell{row: row, col: col})
+	}
+	sort.SliceStable(cells, func(i, j int) bool { return cells[i].row < cells[j].row })
+	nums := make([]uint64, len(cells))
+	for i, c := range cells {
+		nums[i] = c.col
 	}
 	decoded := bytesFromNumbers(nums)
 	// Strip the padding: the first two bytes are how many real bytes follow.

@@ -113,3 +113,36 @@ func TestFmtUptime(t *testing.T) {
 		}
 	}
 }
+
+// A cursor array is only relayed verbatim while its rows are non-decreasing:
+// an out-of-order array comes back rewritten into document offsets and the
+// stream is destroyed (measured on the live server 2026-11-27). Packing must
+// therefore count rows, never carry data in them.
+func TestCursorsUseIncreasingRows(t *testing.T) {
+	blob := make([]byte, 106)
+	for i := range blob {
+		blob[i] = byte(i*7 + 3)
+	}
+	cursors := cursorsFromBytes(blob)
+	if len(cursors) != (len(blob)+bytesPerNumber-1)/bytesPerNumber {
+		t.Fatalf("one cursor per %d-byte word expected, got %d cursors", bytesPerNumber, len(cursors))
+	}
+	prev := -1
+	nums := make([]uint64, 0, len(cursors))
+	for i, c := range cursors {
+		row, ok := c["row"].(int)
+		if !ok {
+			t.Fatalf("cursor %d: row is %T, want int", i, c["row"])
+		}
+		if row <= prev {
+			t.Fatalf("cursor %d: row %d after %d - the server reorders such arrays", i, row, prev)
+		}
+		prev = row
+		col, _ := asCursorInt(c["column"])
+		nums = append(nums, col)
+	}
+	got := bytesFromNumbers(nums)
+	if len(got) < len(blob) || string(got[:len(blob)]) != string(blob) {
+		t.Fatalf("cursors do not carry the blob: got %x want %x", got[:len(blob)], blob)
+	}
+}
